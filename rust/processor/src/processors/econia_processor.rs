@@ -4,7 +4,11 @@ use crate::{
     utils::{database::DbPool, util::parse_timestamp},
 };
 use anyhow::anyhow;
-use aptos_protos::transaction::v1::{transaction::TxnData, write_set_change::Change, Transaction};
+use aptos_protos::transaction::v1::{
+    transaction::TxnData, write_set_change::Change, Transaction, TransactionPayload,
+    transaction_payload::Payload as PayloadType, multisig_transaction_payload::Payload as MultisigPayloadType,
+    MoveType, move_type::Content,
+};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
@@ -14,33 +18,46 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use econia_db::{
     models::{
         BalanceUpdate, CancelOrderEvent, ChangeOrderSizeEvent, CollateralTypeRegisteredEvent,
-        CreatorRewardWithdrawalEvent, DepositEvent, FeesChargedEvent, FillEvent, HoldbackWithdrawalToProtocolEvent,
-        MarketAccountHandle, MarketRegistrationEvent, MergeEvent, MetadataUpdateEvent, PlaceLimitOrderEvent,
-        PlaceMarketOrderEvent, PlaceSwapOrderEvent, ProtocolFeesWithdrawalEvent, QuestionCreatedEvent,
+        CreatorRewardWithdrawalEvent, DepositEvent, FeesChargedEvent, FillEvent,
+        HoldbackWithdrawalToProtocolEvent, MarketAccountHandle, MarketRegistrationEvent,
+        MergeEvent, MetadataUpdateEvent, PlaceLimitOrderEvent, PlaceMarketOrderEvent,
+        PlaceSwapOrderEvent, ProtocolFeesWithdrawalEvent, QuestionCreatedEvent,
         QuestionCreationEvent, QuestionCreatorBanStatusChangeEvent, QuestionCreatorCreditsEvent,
-        QuestionCreatorWhitelistEvent, QuestionHoldbackParamsUpdateEvent, QuestionHoldbackReleaseEvent,
+        QuestionCreatorFeeParamsUpdateEvent, QuestionCreatorWhitelistEvent,
+        QuestionHoldbackParamsUpdateEvent, QuestionHoldbackReleaseEvent,
         QuestionMakerVolumeDiscountParamsUpdateEvent, QuestionProfitDiscountParamsUpdateEvent,
-        QuestionProtocolFeeParamsUpdateEvent, QuestionCreatorFeeParamsUpdateEvent, QuestionSettlementResetEvent,
-        QuestionTakerFeesWithdrawnEvent, RecognizedMarketEvent, RedemptionEvent, SettlementBufferTimeIncreasedEvent,
-        SettlementEvent, SplitEvent, TakerFeeWithdrawalEvent, TakerFillEvent, WithdrawEvent,
+        QuestionProtocolFeeParamsUpdateEvent, QuestionSettlementResetEvent,
+        QuestionTakerFeesWithdrawnEvent, RecognizedMarketEvent, RedemptionEvent,
+        SettlementBufferTimeIncreasedEvent, SettlementEvent, SplitEvent, QuestionTakerFeeWithdrawalEvent, UserTakerFeeWithdrawalEvent,
+        TakerFillEvent, WithdrawEvent,
     },
     schema::public::{
-        balance_updates_by_handle, cancel_order_events, change_order_size_events, collateral_type_registered_events,
-        creator_reward_withdrawal_events, deposit_events, fees_charged_events, fill_events, holdback_withdrawal_to_protocol_events,
+        balance_updates_by_handle, cancel_order_events, change_order_size_events,
+        collateral_type_registered_events, creator_reward_withdrawal_events, deposit_events,
+        fees_charged_events, fill_events, holdback_withdrawal_to_protocol_events,
         market_account_handles, market_registration_events, merge_events, metadata_update_events,
-        place_limit_order_events, place_market_order_events, place_swap_order_events, protocol_fees_withdrawal_events,
-        question_created_events, question_creation_events, question_creator_ban_status_change_events, question_creator_credits_events,
-        question_creator_whitelist_events, question_holdback_params_update_events, question_holdback_release_events,
-        question_maker_volume_discount_params_update_events, question_profit_discount_params_update_events,
-        question_protocol_fee_params_update_events, question_creator_fee_params_update_events, question_settlement_reset_events,
-        question_taker_fees_withdrawn_events, recognized_market_events, redemption_events, settlement_buffer_time_increased_events,
-        settlement_events, split_events, taker_fee_withdrawal_events, taker_fill_events, withdraw_events,
+        place_limit_order_events, place_market_order_events, place_swap_order_events,
+        protocol_fees_withdrawal_events, question_created_events, question_creation_events,
+        question_creator_ban_status_change_events, question_creator_credits_events,
+        question_creator_fee_params_update_events, question_creator_whitelist_events,
+        question_holdback_params_update_events, question_holdback_release_events,
+        question_maker_volume_discount_params_update_events,
+        question_profit_discount_params_update_events, question_protocol_fee_params_update_events,
+        question_settlement_reset_events, question_taker_fees_withdrawn_events,
+        recognized_market_events, redemption_events, settlement_buffer_time_increased_events,
+        settlement_events, split_events, question_taker_fee_withdrawal_events, user_taker_fee_withdrawal_events, taker_fill_events,
+        withdraw_events,
     },
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, fmt::Debug, str::FromStr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    str::FromStr,
+    sync::Arc,
+};
 
 pub const NAME: &str = "econia_processor";
 
@@ -84,10 +101,10 @@ fn event_type_matches_base(event_type: &str, base_type: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct EconiaProcessorConfig {
     pub econia_address: String,
-    pub prediction_market_address: String,
-    pub prediction_market_deployer_address: String,
-    pub underwriter_id: BigDecimal,
-    pub custodian_id: BigDecimal,
+    pub prediction_market_addresses: Vec<String>,
+    pub prediction_market_deployer_addresses: Vec<String>,
+    pub underwriter_ids: Vec<BigDecimal>,
+    pub custodian_ids: Vec<BigDecimal>,
 }
 
 pub struct EconiaTransactionProcessor {
@@ -177,6 +194,111 @@ fn opt_value_to_i16(value: Option<&Value>) -> anyhow::Result<i16> {
             "key not found or not a supported number type (i.e float)"
         )),
     }
+}
+
+/// Extracts type arguments from a single MoveType recursively
+fn extract_type_arguments_from_move_type(type_arg: &MoveType) -> Vec<String> {
+    let mut type_args = Vec::new();
+    
+    if let Some(content) = &type_arg.content {
+        match content {
+            Content::Struct(struct_tag) => {
+                // Build the main struct type
+                let mut type_arg_string = format!(
+                    "{}::{}::{}",
+                    struct_tag.address,
+                    struct_tag.module,
+                    struct_tag.name
+                );
+                
+                // Add generic type parameters if they exist
+                if !struct_tag.generic_type_params.is_empty() {
+                    let generic_params: Vec<String> = struct_tag.generic_type_params
+                        .iter()
+                        .flat_map(|generic_param| extract_type_arguments_from_move_type(generic_param))
+                        .collect();
+                    
+                    if !generic_params.is_empty() {
+                        type_arg_string.push('<');
+                        type_arg_string.push_str(&generic_params.join(","));
+                        type_arg_string.push('>');
+                    }
+                }
+                
+                type_args.push(type_arg_string);
+                
+                // Also extract individual generic types for the complete list
+                for generic_param in &struct_tag.generic_type_params {
+                    type_args.extend(extract_type_arguments_from_move_type(generic_param));
+                }
+            },
+            _ => {
+                // For other types (Vector, Reference, etc.), we might want to handle them
+                // For now, we'll skip them as they're not struct types
+                tracing::trace!(
+                    "Skipping non-struct type argument: {:?}",
+                    content
+                );
+            },
+        }
+    }
+    
+    type_args
+}
+
+/// Extracts type arguments from transaction payload and returns them as a vector of strings.
+/// For EntryFunctionPayload: extracts from type_arguments field
+/// For ScriptPayload: extracts from type_arguments field
+/// For MultisigPayload: extracts from nested transaction payload
+/// Returns empty vector if no type arguments found or unsupported payload type
+fn extract_type_arguments_from_payload(payload: &TransactionPayload, version: i64) -> Vec<String> {
+    let mut type_args = Vec::new();
+    
+    if payload.payload.as_ref().is_none() {
+        return type_args;
+    }
+    
+    match payload.payload.as_ref().unwrap() {
+        PayloadType::EntryFunctionPayload(inner) => {
+            // Directly access type_arguments from EntryFunctionPayload
+            for type_arg in &inner.type_arguments {
+                type_args.extend(extract_type_arguments_from_move_type(type_arg));
+            }
+        },
+        PayloadType::ScriptPayload(inner) => {
+            // Directly access type_arguments from ScriptPayload
+            for type_arg in &inner.type_arguments {
+                type_args.extend(extract_type_arguments_from_move_type(type_arg));
+            }
+        },
+        PayloadType::MultisigPayload(inner) => {
+            // Extract type arguments from nested transaction payload
+            if let Some(nested_payload) = inner.transaction_payload.as_ref() {
+                match nested_payload.payload.as_ref() {
+                    Some(MultisigPayloadType::EntryFunctionPayload(nested_inner)) => {
+                        // Extract type arguments from nested EntryFunctionPayload
+                        for type_arg in &nested_inner.type_arguments {
+                            type_args.extend(extract_type_arguments_from_move_type(type_arg));
+                        }
+                    },
+                    _ => {
+                        tracing::trace!(
+                            "Skipping type argument extraction for unsupported nested payload type in MultisigPayload"
+                        );
+                    },
+                }
+            }
+        },
+        // Skip other payload types (WriteSetPayload, etc.)
+        _ => {
+            tracing::trace!(
+                "Skipping type argument extraction for unsupported payload type: {:?}",
+                payload.r#type()
+            );
+        },
+    }
+    
+    type_args
 }
 
 // If we try to insert an event twice, as according to its transaction
@@ -593,13 +715,28 @@ async fn insert_redemption_events(
     Ok(())
 }
 
-async fn insert_taker_fee_withdrawal_events(
+async fn insert_question_taker_fee_withdrawal_events(
     conn: &mut AsyncPgConnection,
-    events: Vec<TakerFeeWithdrawalEvent>,
+    events: Vec<QuestionTakerFeeWithdrawalEvent>,
 ) -> Result<(), diesel::result::Error> {
     let chunks = events.chunks(MAX_EVENTS_PER_CHUNCK);
     for e in chunks {
-        diesel::insert_into(taker_fee_withdrawal_events::table)
+        diesel::insert_into(question_taker_fee_withdrawal_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_user_taker_fee_withdrawal_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<UserTakerFeeWithdrawalEvent>,
+) -> Result<(), diesel::result::Error> {
+    let chunks = events.chunks(MAX_EVENTS_PER_CHUNCK);
+    for e in chunks {
+        diesel::insert_into(user_taker_fee_withdrawal_events::table)
             .values(e)
             .on_conflict_do_nothing()
             .execute(conn)
@@ -1174,6 +1311,7 @@ fn event_data_to_taker_fill_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<TakerFillEvent> {
     let emit_address = strip_hex_number(event.account_address.to_string())?;
     let user = strip_hex_number(opt_value_to_string(event.data.get("user"))?)?;
@@ -1236,6 +1374,7 @@ fn event_data_to_taker_fill_event(
         txn_version,
         event_idx,
         emit_address,
+        contract_address,
         time,
         user,
         question_id,
@@ -1257,6 +1396,7 @@ fn event_data_to_split_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<SplitEvent> {
     let emit_address = strip_hex_number(event.account_address.to_string())?;
     let user = strip_hex_number(opt_value_to_string(event.data.get("user"))?)?;
@@ -1267,6 +1407,7 @@ fn event_data_to_split_event(
         txn_version,
         event_idx,
         emit_address,
+        contract_address,
         time,
         user,
         question_id,
@@ -1281,6 +1422,7 @@ fn event_data_to_merge_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<MergeEvent> {
     let emit_address = strip_hex_number(event.account_address.to_string())?;
     let user = strip_hex_number(opt_value_to_string(event.data.get("user"))?)?;
@@ -1291,6 +1433,7 @@ fn event_data_to_merge_event(
         txn_version,
         event_idx,
         emit_address,
+        contract_address,
         time,
         user,
         question_id,
@@ -1305,6 +1448,7 @@ fn event_data_to_settlement_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<SettlementEvent> {
     let emit_address = strip_hex_number(event.account_address.to_string())?;
     let question_id = opt_value_to_big_decimal(event.data.get("question_id"))?;
@@ -1314,6 +1458,7 @@ fn event_data_to_settlement_event(
         txn_version,
         event_idx,
         emit_address,
+        contract_address,
         time,
         question_id,
         settlement_price,
@@ -1327,6 +1472,8 @@ fn event_data_to_question_creation_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
+    type_args: Option<Vec<String>>,
 ) -> anyhow::Result<QuestionCreationEvent> {
     let emit_address = strip_hex_number(event.account_address.to_string())?;
     let question_id = opt_value_to_big_decimal(event.data.get("question_id"))?;
@@ -1344,6 +1491,7 @@ fn event_data_to_question_creation_event(
         txn_version,
         event_idx,
         emit_address,
+        contract_address,
         time,
         question_id,
         yes_token_market_id,
@@ -1354,6 +1502,9 @@ fn event_data_to_question_creation_event(
         min_order_size,
         decimals,
         metadata,
+        collateral_type: type_args
+            .and_then(|args| args.get(0).cloned())
+            .unwrap_or_else(|| "Unknown".to_string()),
     };
 
     Ok(question_creation_event)
@@ -1364,8 +1515,12 @@ fn event_data_to_metadata_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<MetadataUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let metadata = opt_value_to_string(data.get("metadata"))?;
 
@@ -1373,6 +1528,7 @@ fn event_data_to_metadata_update_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         metadata,
@@ -1384,8 +1540,12 @@ fn event_data_to_question_creator_whitelist_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionCreatorWhitelistEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_creator = opt_value_to_string(data.get("question_creator"))?;
     let whitelisted = opt_value_to_bool(data.get("whitelisted"))?;
 
@@ -1393,6 +1553,7 @@ fn event_data_to_question_creator_whitelist_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_creator,
         whitelisted,
@@ -1404,14 +1565,19 @@ fn event_data_to_question_settlement_reset_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionSettlementResetEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
 
     Ok(QuestionSettlementResetEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
     })
@@ -1422,8 +1588,12 @@ fn event_data_to_settlement_buffer_time_increased_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<SettlementBufferTimeIncreasedEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let increment = opt_value_to_big_decimal(data.get("increment"))?;
 
@@ -1431,6 +1601,7 @@ fn event_data_to_settlement_buffer_time_increased_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         increment,
@@ -1442,6 +1613,7 @@ fn event_data_to_collateral_type_registered_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<CollateralTypeRegisteredEvent> {
     // Extract collateral type from the event type string
     // Event type format: "address::ctf_market_adapter::CollateralTypeRegisteredEvent<Type>"
@@ -1460,6 +1632,7 @@ fn event_data_to_collateral_type_registered_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         collateral_type,
         time,
     })
@@ -1470,8 +1643,12 @@ fn event_data_to_question_created_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionCreatedEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let yes_token_market_id = opt_value_to_big_decimal(data.get("yes_token_market_id"))?;
     let no_token_market_id = opt_value_to_big_decimal(data.get("no_token_market_id"))?;
@@ -1480,6 +1657,7 @@ fn event_data_to_question_created_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         yes_token_market_id,
@@ -1492,22 +1670,34 @@ fn event_data_to_deposit_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<DepositEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let user = opt_value_to_string(data.get("user"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
-    let token = opt_value_to_bool(data.get("token"))?;
-    let amount = opt_value_to_big_decimal(data.get("amount"))?;
+    let _token = opt_value_to_bool(data.get("token"))?;
+    let _amount = opt_value_to_big_decimal(data.get("amount"))?;
 
     Ok(DepositEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         user,
         question_id,
-        token,
-        amount,
+        token: event.data.get("token").unwrap().as_bool().unwrap(),
+        amount: event
+            .data
+            .get("amount")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse::<BigDecimal>()
+            .unwrap(),
     })
 }
 
@@ -1516,8 +1706,12 @@ fn event_data_to_withdraw_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<WithdrawEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let user = opt_value_to_string(data.get("user"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let token = opt_value_to_bool(data.get("token"))?;
@@ -1527,6 +1721,7 @@ fn event_data_to_withdraw_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         user,
         question_id,
@@ -1540,8 +1735,12 @@ fn event_data_to_redemption_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<RedemptionEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let user = opt_value_to_string(data.get("user"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let yes_token_amount = opt_value_to_big_decimal(data.get("yes_token_amount"))?;
@@ -1552,6 +1751,7 @@ fn event_data_to_redemption_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         user,
         question_id,
@@ -1561,21 +1761,26 @@ fn event_data_to_redemption_event(
     })
 }
 
-fn event_data_to_taker_fee_withdrawal_event(
+fn event_data_to_question_taker_fee_withdrawal_event(
     event: &EventModel,
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
-) -> anyhow::Result<TakerFeeWithdrawalEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
-    let integrator = opt_value_to_string(data.get("user"))?; // Changed from "integrator" to "user"
+    contract_address: String,
+) -> anyhow::Result<QuestionTakerFeeWithdrawalEvent> {
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
+    let integrator = opt_value_to_string(data.get("integrator"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let amount = opt_value_to_big_decimal(data.get("amount"))?;
 
-    Ok(TakerFeeWithdrawalEvent {
+    Ok(QuestionTakerFeeWithdrawalEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         integrator,
         question_id,
@@ -1583,13 +1788,45 @@ fn event_data_to_taker_fee_withdrawal_event(
     })
 }
 
+fn event_data_to_user_taker_fee_withdrawal_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<UserTakerFeeWithdrawalEvent> {
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
+    let user = opt_value_to_string(data.get("user"))?;
+    let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
+    let amount = opt_value_to_big_decimal(data.get("amount"))?;
+
+    Ok(UserTakerFeeWithdrawalEvent {
+        txn_version,
+        event_idx,
+        emit_address: event.account_address.clone(),
+        contract_address,
+        time,
+        user,
+        question_id,
+        amount,
+    })
+}
+
+
 fn event_data_to_question_creator_credits_event(
     event: &EventModel,
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionCreatorCreditsEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_creator = opt_value_to_string(data.get("question_creator"))?;
     let credits = opt_value_to_big_decimal(data.get("credits"))?;
 
@@ -1597,6 +1834,7 @@ fn event_data_to_question_creator_credits_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_creator,
         credits,
@@ -1608,8 +1846,12 @@ fn event_data_to_question_creator_ban_status_change_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionCreatorBanStatusChangeEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_creator = opt_value_to_string(data.get("question_creator"))?;
     let banned = opt_value_to_bool(data.get("banned"))?;
 
@@ -1617,6 +1859,7 @@ fn event_data_to_question_creator_ban_status_change_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_creator,
         banned,
@@ -1628,8 +1871,12 @@ fn event_data_to_question_holdback_params_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionHoldbackParamsUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let holdback_params = opt_value_to_string(data.get("holdback_params"))?;
 
@@ -1637,6 +1884,7 @@ fn event_data_to_question_holdback_params_update_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         holdback_params,
@@ -1648,14 +1896,19 @@ fn event_data_to_question_taker_fees_withdrawn_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionTakerFeesWithdrawnEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
 
     Ok(QuestionTakerFeesWithdrawnEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
     })
@@ -1666,14 +1919,19 @@ fn event_data_to_question_holdback_release_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionHoldbackReleaseEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
 
     Ok(QuestionHoldbackReleaseEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
     })
@@ -1684,8 +1942,12 @@ fn event_data_to_question_protocol_fee_params_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionProtocolFeeParamsUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let protocol_fee_params = opt_value_to_string(data.get("protocol_fee_params"))?;
 
@@ -1693,6 +1955,7 @@ fn event_data_to_question_protocol_fee_params_update_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         protocol_fee_params,
@@ -1704,8 +1967,12 @@ fn event_data_to_question_creator_fee_params_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionCreatorFeeParamsUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let creator_fee_params = opt_value_to_string(data.get("creator_fee_params"))?;
 
@@ -1713,6 +1980,7 @@ fn event_data_to_question_creator_fee_params_update_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         creator_fee_params,
@@ -1724,16 +1992,22 @@ fn event_data_to_question_profit_discount_params_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionProfitDiscountParamsUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let profit_discount_params = opt_value_to_string(data.get("profit_discount_params"))?;
-    let profit_discount_tier_thresholds = opt_value_to_string(data.get("profit_discount_tier_thresholds"))?;
+    let profit_discount_tier_thresholds =
+        opt_value_to_string(data.get("profit_discount_tier_thresholds"))?;
 
     Ok(QuestionProfitDiscountParamsUpdateEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         profit_discount_params,
@@ -1746,16 +2020,23 @@ fn event_data_to_question_maker_volume_discount_params_update_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<QuestionMakerVolumeDiscountParamsUpdateEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
-    let maker_volume_discount_params = opt_value_to_string(data.get("maker_volume_discount_params"))?;
-    let maker_volume_discount_tier_thresholds = opt_value_to_string(data.get("maker_volume_discount_tier_thresholds"))?;
+    let maker_volume_discount_params =
+        opt_value_to_string(data.get("maker_volume_discount_params"))?;
+    let maker_volume_discount_tier_thresholds =
+        opt_value_to_string(data.get("maker_volume_discount_tier_thresholds"))?;
 
     Ok(QuestionMakerVolumeDiscountParamsUpdateEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         maker_volume_discount_params,
@@ -1768,8 +2049,12 @@ fn event_data_to_fees_charged_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<FeesChargedEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let chargeable_amount = opt_value_to_big_decimal(data.get("chargeable_amount"))?;
     let protocol_fees = opt_value_to_big_decimal(data.get("protocol_fees"))?;
@@ -1780,6 +2065,7 @@ fn event_data_to_fees_charged_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         chargeable_amount,
@@ -1794,17 +2080,31 @@ fn event_data_to_creator_reward_withdrawal_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<CreatorRewardWithdrawalEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_creator = opt_value_to_string(data.get("question_creator"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
-    let amount_withdrawn = opt_value_to_big_decimal(data.get("amount_withdrawn"))?;
+    
+    // Handle both 'amount_withdrawn' and 'amount_deposited' field names
+    let amount_withdrawn = if let Ok(amount) = opt_value_to_big_decimal(data.get("amount_withdrawn")) {
+        amount
+    } else if let Ok(amount) = opt_value_to_big_decimal(data.get("amount_deposited")) {
+        amount
+    } else {
+        return Err(anyhow!("Neither 'amount_withdrawn' nor 'amount_deposited' field found"));
+    };
+    
     let holdback = opt_value_to_bool(data.get("holdback"))?;
 
     Ok(CreatorRewardWithdrawalEvent {
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_creator,
         question_id,
@@ -1818,8 +2118,12 @@ fn event_data_to_protocol_fees_withdrawal_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<ProtocolFeesWithdrawalEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let amount = opt_value_to_big_decimal(data.get("amount"))?;
 
@@ -1827,6 +2131,7 @@ fn event_data_to_protocol_fees_withdrawal_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         amount,
@@ -1838,8 +2143,12 @@ fn event_data_to_holdback_withdrawal_to_protocol_event(
     txn_version: BigDecimal,
     event_idx: BigDecimal,
     time: DateTime<Utc>,
+    contract_address: String,
 ) -> anyhow::Result<HoldbackWithdrawalToProtocolEvent> {
-    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    let data = event
+        .data
+        .as_object()
+        .ok_or(anyhow!("data is not an object"))?;
     let question_id = opt_value_to_big_decimal(data.get("question_id"))?;
     let amount = opt_value_to_big_decimal(data.get("amount"))?;
 
@@ -1847,6 +2156,7 @@ fn event_data_to_holdback_withdrawal_to_protocol_event(
         txn_version,
         event_idx,
         emit_address: event.account_address.clone(),
+        contract_address,
         time,
         question_id,
         amount,
@@ -1905,146 +2215,42 @@ impl ProcessorTrait for EconiaTransactionProcessor {
         let market_accounts_type_string = format!("{econia_address}::user::MarketAccounts");
         let market_account_type_string = format!("{econia_address}::user::MarketAccount");
 
-        let cancel_order_type = format!("{}::user::CancelOrderEvent", econia_address);
-        let change_order_size_type = format!("{}::user::ChangeOrderSizeEvent", econia_address);
-        let fill_type = format!("{}::user::FillEvent", econia_address);
-        let market_registration_type =
-            format!("{}::registry::MarketRegistrationEvent", econia_address);
-        let place_limit_order_type = format!("{}::user::PlaceLimitOrderEvent", econia_address);
-        let place_market_order_type = format!("{}::user::PlaceMarketOrderEvent", econia_address);
-        let _place_swap_order_type = format!("{}::market::PlaceSwapOrderEvent", econia_address);
-        let recognized_market_type = format!("{}::registry::RecognizedMarketEvent", econia_address);
+        // Process multiple prediction market addresses
+        let prediction_market_addresses: Vec<String> = self
+            .config
+            .prediction_market_addresses
+            .iter()
+            .map(|addr| strip_hex_number(addr.clone()))
+            .collect::<anyhow::Result<Vec<String>>>()?;
 
-        let prediction_market_address =
-            strip_hex_number(self.config.prediction_market_address.clone())?;
-        let taker_fill_type = format!(
-            "{}::ctf_market_adapter::FillEvent",
-            prediction_market_address
-        );
-        let split_type = format!(
-            "{}::ctf_market_adapter::SplitEvent",
-            prediction_market_address
-        );
-        let merge_type = format!(
-            "{}::ctf_market_adapter::MergeEvent",
-            prediction_market_address
-        );
-        let settlement_type = format!(
-            "{}::ctf::QuestionSettlementEvent",
-            prediction_market_address
-        );
+        // Process multiple prediction market deployer addresses
+        let prediction_market_deployer_addresses: Vec<String> = self
+            .config
+            .prediction_market_deployer_addresses
+            .iter()
+            .map(|addr| strip_hex_number(addr.clone()))
+            .collect::<anyhow::Result<Vec<String>>>()?;
 
-        let prediction_market_deployer_address =
-            strip_hex_number(self.config.prediction_market_deployer_address.clone())?;
-        let question_creation_type = format!(
-            "{}::connector::QuestionCreationEvent",
-            prediction_market_deployer_address
-        );
-        let metadata_update_type = format!(
-            "{}::registry::QuestionMetadataUpdateEvent",
-            prediction_market_deployer_address
-        );
+        let underwriter_ids: HashSet<String> = self
+            .config
+            .underwriter_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let custodian_ids: HashSet<String> = self
+            .config
+            .custodian_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
 
-        // New prediction market event types
-        let question_creator_whitelist_type = format!(
-            "{}::registry::QuestionCreatorWhitelistEvent",
-            prediction_market_deployer_address
-        );
-        let question_settlement_reset_type = format!(
-            "{}::ctf::QuestionSettlementResetEvent",
-            prediction_market_address
-        );
-        let settlement_buffer_time_increased_type = format!(
-            "{}::ctf::SettlementBufferTimeIncreasedEvent",
-            prediction_market_address
-        );
-        let collateral_type_registered_type = format!(
-            "{}::ctf_market_adapter::CollateralTypeRegisteredEvent",
-            prediction_market_address
-        );
-        let question_created_type = format!(
-            "{}::ctf_market_adapter::QuestionCreatedEvent",
-            prediction_market_address
-        );
-        let deposit_type = format!(
-            "{}::ctf_market_adapter::DepositEvent",
-            prediction_market_address
-        );
-        let withdraw_type = format!(
-            "{}::ctf_market_adapter::WithdrawEvent",
-            prediction_market_address
-        );
-        let redemption_type = format!(
-            "{}::ctf_market_adapter::RedemptionEvent",
-            prediction_market_address
-        );
-        let taker_fee_withdrawal_type = format!(
-            "{}::connector::TakerFeeWithdrawalEvent",
-            prediction_market_deployer_address
-        );
-        let question_creator_credits_type = format!(
-            "{}::creator::QuestionCreatorCreditsEvent",
-            prediction_market_deployer_address
-        );
-        let question_creator_ban_status_change_type = format!(
-            "{}::creator::QuestionCreatorBanStatusChangeEvent",
-            prediction_market_deployer_address
-        );
-        let question_holdback_params_update_type = format!(
-            "{}::registry::QuestionHoldbackParamsUpdateEvent",
-            prediction_market_deployer_address
-        );
-        let question_taker_fees_withdrawn_type = format!(
-            "{}::registry::QuestionTakerFeesWithdrawnEvent",
-            prediction_market_deployer_address
-        );
-        let question_holdback_release_type = format!(
-            "{}::registry::QuestionHoldbackReleaseEvent",
-            prediction_market_deployer_address
-        );
-        let question_protocol_fee_params_update_type = format!(
-            "{}::registry::QuestionProtocolFeeParamsUpdateEvent",
-            prediction_market_deployer_address
-        );
-        let question_creator_fee_params_update_type = format!(
-            "{}::registry::QuestionCreatorFeeParamsUpdateEvent",
-            prediction_market_deployer_address
-        );
-        let question_profit_discount_params_update_type = format!(
-            "{}::registry::QuestionProfitDiscountParamsUpdateEvent",
-            prediction_market_deployer_address
-        );
-        let question_maker_volume_discount_params_update_type = format!(
-            "{}::registry::QuestionMakerVolumeDiscountParamsUpdateEvent",
-            prediction_market_deployer_address
-        );
-        let fees_charged_type = format!(
-            "{}::fees::FeesChargedEvent",
-            prediction_market_deployer_address
-        );
-        let creator_reward_withdrawal_type = format!(
-            "{}::fees::CreatorRewardWithdrawalEvent",
-            prediction_market_deployer_address
-        );
-        let protocol_fees_withdrawal_type = format!(
-            "{}::fees::ProtocolFeesWithdrawalEvent",
-            prediction_market_deployer_address
-        );
-        let holdback_withdrawal_to_protocol_type = format!(
-            "{}::fees::HoldbackWithdrawalToProtocolEvent",
-            prediction_market_deployer_address
-        );
-
-        let underwriter_id = self.config.underwriter_id.clone();
-        let custodian_id = self.config.custodian_id.clone();
-
-        // TODO: change back to debug
-        tracing::info!(
-            "Configuration: econia_address={}, prediction_market_address={}, underwriter_id={}, custodian_id={}",
+        tracing::debug!(
+            "Configuration: econia_address={}, prediction_market_addresses={:?}, prediction_market_deployer_addresses={:?}, underwriter_ids={:?}, custodian_ids={:?}",
             econia_address,
-            prediction_market_address,
-            underwriter_id,
-            custodian_id
+            prediction_market_addresses,
+            prediction_market_deployer_addresses,
+            underwriter_ids,
+            custodian_ids
         );
 
         let mut balance_updates = vec![];
@@ -2074,7 +2280,8 @@ impl ProcessorTrait for EconiaTransactionProcessor {
         let mut deposit_events = vec![];
         let mut withdraw_events = vec![];
         let mut redemption_events = vec![];
-        let mut taker_fee_withdrawal_events = vec![];
+        let mut question_taker_fee_withdrawal_events = vec![];
+        let mut user_taker_fee_withdrawal_events = vec![];
         let mut question_creator_credits_events = vec![];
         let mut question_creator_ban_status_change_events = vec![];
         let mut question_holdback_params_update_events = vec![];
@@ -2108,15 +2315,27 @@ impl ProcessorTrait for EconiaTransactionProcessor {
             };
             let events = EventModel::from_events(raw_events, txn_version, block_height);
 
-            tracing::trace!(
+            // Extract type arguments from transaction payload
+            let transaction_type_args: Option<Vec<String>> = 
+                if let TxnData::User(user_txn) = txn_data {
+                    user_txn.request
+                        .as_ref()
+                        .and_then(|request| request.payload.as_ref())
+                        .map(|payload| extract_type_arguments_from_payload(payload, txn_version))
+                        .filter(|type_args| !type_args.is_empty())
+                } else {
+                    None
+                };
+
+            tracing::info!(
                 "Processing transaction {}/{}: version={}, block_height={}, events={}",
                 txn_index + 1,
                 user_transactions.len(),
                 txn_version,
                 block_height,
-                events.len()
+                events.len(),
             );
-
+       
             for (index, event) in events.iter().enumerate() {
                 let split = event.type_.split_once("::");
                 let (address, tail) = if let Some(e) = split {
@@ -2137,7 +2356,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
 
                 processed_events += 1;
 
-                tracing::trace!(
+                tracing::info!(
                     "Processing event {}/{}: type={}, address={}, data={:?}",
                     index + 1,
                     events.len(),
@@ -2146,340 +2365,458 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     event.data
                 );
 
-                if event_type == recognized_market_type {
-                    let event_underwriter_id =
-                        opt_value_to_big_decimal(event.data.get("underwriter_id"))?;
-                    if event_underwriter_id != underwriter_id {
-                        tracing::trace!(
-                            "Skipping recognized market event: underwriter_id mismatch (expected={}, got={})",
-                            underwriter_id,
-                            event_underwriter_id
-                        );
-                        continue;
+                // First switch on addresses
+                if address == econia_address {
+                    // Econia events - switch on modules
+                    if tail.starts_with("user::") {
+                        // User module events
+                        if tail == "user::CancelOrderEvent" {
+                            let event_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("custodian_id"))?;
+                            if !custodian_ids.contains(&event_custodian_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping cancel order event: custodian_id mismatch (expected={:?}, got={})",
+                                    custodian_ids,
+                                    event_custodian_id
+                                );
+                                continue;
+                            }
+                            cancel_order_events.push(event_data_to_cancel_order_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                event_custodian_id,
+                            )?);
+                        } else if tail == "user::ChangeOrderSizeEvent" {
+                            let event_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("custodian_id"))?;
+                            if !custodian_ids.contains(&event_custodian_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping change order size event: custodian_id mismatch (expected={:?}, got={})",
+                                    custodian_ids,
+                                    event_custodian_id
+                                );
+                                continue;
+                            }
+                            change_order_size_events.push(event_data_to_change_order_size_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                event_custodian_id,
+                            )?);
+                        } else if tail == "user::FillEvent" {
+                            let maker_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("maker_custodian_id"))?;
+                            let taker_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("taker_custodian_id"))?;
+                            if !custodian_ids.contains(&maker_custodian_id.to_string())
+                                || !custodian_ids.contains(&taker_custodian_id.to_string())
+                            {
+                                tracing::trace!(
+                                    "Skipping fill event: custodian_id mismatch (maker={}, taker={}, expected={:?})",
+                                    maker_custodian_id,
+                                    taker_custodian_id,
+                                    custodian_ids
+                                );
+                                continue;
+                            }
+                            fill_events.push(event_data_to_fill_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                maker_custodian_id,
+                            )?);
+                        } else if tail == "user::PlaceLimitOrderEvent" {
+                            let event_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("custodian_id"))?;
+                            if !custodian_ids.contains(&event_custodian_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping place limit order event: custodian_id mismatch (expected={:?}, got={})",
+                                    custodian_ids,
+                                    event_custodian_id
+                                );
+                                continue;
+                            }
+                            place_limit_order_events.push(event_data_to_place_limit_order_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                event_custodian_id,
+                            )?);
+                        } else if tail == "user::PlaceMarketOrderEvent" {
+                            let event_custodian_id =
+                                opt_value_to_big_decimal(event.data.get("custodian_id"))?;
+                            if !custodian_ids.contains(&event_custodian_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping place market order event: custodian_id mismatch (expected={:?}, got={})",
+                                    custodian_ids,
+                                    event_custodian_id
+                                );
+                                continue;
+                            }
+                            place_market_order_events.push(event_data_to_place_market_order_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                event_custodian_id,
+                            )?);
+                        }
+                    } else if tail.starts_with("registry::") {
+                        // Registry module events
+                        if tail == "registry::MarketRegistrationEvent" {
+                            let event_underwriter_id =
+                                opt_value_to_big_decimal(event.data.get("underwriter_id"))?;
+                            if !underwriter_ids.contains(&event_underwriter_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping market registration event: underwriter_id mismatch (expected={:?}, got={})",
+                                    underwriter_ids,
+                                    event_underwriter_id
+                                );
+                                continue;
+                            }
+                            market_registration_events.push(
+                                event_data_to_market_registration_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    event_underwriter_id,
+                                )?,
+                            );
+                        } else if tail == "registry::RecognizedMarketEvent" {
+                            let event_underwriter_id =
+                                opt_value_to_big_decimal(event.data.get("underwriter_id"))?;
+                            if !underwriter_ids.contains(&event_underwriter_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping recognized market event: underwriter_id mismatch (expected={:?}, got={})",
+                                    underwriter_ids,
+                                    event_underwriter_id
+                                );
+                                continue;
+                            }
+                            recognized_market_events.push(event_data_to_recognized_market_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                event_underwriter_id,
+                            )?);
+                        }
+                    }/*  else if tail.starts_with("market::") {
+                        // Market module events
+                        if tail == "market::PlaceSwapOrderEvent" {
+                            place_swap_order_events.push(event_data_to_place_swap_order_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                            )?);
+                        }
+                    } */
+                } else if prediction_market_addresses.contains(&address) {
+                    // Prediction market events - switch on modules
+                    if tail.starts_with("registry::") {
+                        if tail == "registry::QuestionCreatorWhitelistEvent" {
+                            question_creator_whitelist_events.push(
+                                event_data_to_question_creator_whitelist_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("ctf::") {
+                        if tail == "ctf::QuestionSettlementEvent" {
+                            settlement_events.push(event_data_to_settlement_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf::QuestionSettlementResetEvent" {
+                            question_settlement_reset_events.push(
+                                event_data_to_question_settlement_reset_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "ctf::SettlementBufferTimeIncreasedEvent" {
+                            settlement_buffer_time_increased_events.push(
+                                event_data_to_settlement_buffer_time_increased_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("ctf_market_adapter::") {
+                        if tail == "ctf_market_adapter::CollateralTypeRegisteredEvent" {
+                            collateral_type_registered_events.push(
+                                event_data_to_collateral_type_registered_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "ctf_market_adapter::QuestionCreatedEvent" {
+                            question_created_events.push(event_data_to_question_created_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::DepositEvent" {
+                            deposit_events.push(event_data_to_deposit_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::WithdrawEvent" {
+                            withdraw_events.push(event_data_to_withdraw_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::FillEvent" {
+                            taker_fill_events.push(event_data_to_taker_fill_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::SplitEvent" {
+                            split_events.push(event_data_to_split_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::MergeEvent" {
+                            merge_events.push(event_data_to_merge_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::RedemptionEvent" {
+                            redemption_events.push(event_data_to_redemption_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "ctf_market_adapter::TakerFeeWithdrawalEvent" {
+                            question_taker_fee_withdrawal_events.push(
+                                event_data_to_question_taker_fee_withdrawal_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
                     }
-                    recognized_market_events.push(event_data_to_recognized_market_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        underwriter_id.clone(),
-                    )?);
-                } else if event_type == cancel_order_type {
-                    let event_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("custodian_id"))?;
-                    if event_custodian_id != custodian_id {
-                        tracing::trace!(
-                            "Skipping cancel order event: custodian_id mismatch (expected={}, got={})",
-                            custodian_id,
-                            event_custodian_id
-                        );
-                        continue;
+                } else if prediction_market_deployer_addresses.contains(&address) {
+                    // Prediction market deployer events - switch on modules
+                    if tail.starts_with("creator::") {
+                        if tail == "creator::QuestionCreatorCreditsEvent" {
+                            question_creator_credits_events.push(
+                                event_data_to_question_creator_credits_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "creator::QuestionCreatorBanStatusChangeEvent" {
+                            question_creator_ban_status_change_events.push(
+                                event_data_to_question_creator_ban_status_change_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("registry::") {
+                        if tail == "registry::QuestionMetadataUpdateEvent" {
+                            metadata_update_events.push(event_data_to_metadata_update_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "registry::QuestionHoldbackParamsUpdateEvent" {
+                            question_holdback_params_update_events.push(
+                                event_data_to_question_holdback_params_update_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionTakerFeesWithdrawnEvent" {
+                            question_taker_fees_withdrawn_events.push(
+                                event_data_to_question_taker_fees_withdrawn_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionHoldbackReleaseEvent" {
+                            question_holdback_release_events.push(
+                                event_data_to_question_holdback_release_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionProtocolFeeParamsUpdateEvent" {
+                            question_protocol_fee_params_update_events.push(
+                                event_data_to_question_protocol_fee_params_update_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionCreatorFeeParamsUpdateEvent" {
+                            question_creator_fee_params_update_events.push(
+                                event_data_to_question_creator_fee_params_update_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionProfitDiscountParamsUpdateEvent" {
+                            question_profit_discount_params_update_events.push(
+                                event_data_to_question_profit_discount_params_update_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "registry::QuestionMakerVolumeDiscountParamsUpdateEvent" {
+                            question_maker_volume_discount_params_update_events.push(
+                                event_data_to_question_maker_volume_discount_params_update_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("connector::") {
+                        if tail == "connector::CollateralTypeRegisteredEvent" {
+                            collateral_type_registered_events.push(
+                                event_data_to_collateral_type_registered_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "connector::QuestionCreationEvent" {
+                            question_creation_events.push(event_data_to_question_creation_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                                transaction_type_args.clone(),
+                            )?);
+                        } else if tail == "connector::TakerFeeWithdrawalEvent" {
+                            user_taker_fee_withdrawal_events.push(
+                                event_data_to_user_taker_fee_withdrawal_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("fees::") {
+                        if tail == "fees::FeesChargedEvent" {
+                            fees_charged_events.push(event_data_to_fees_charged_event(
+                                event,
+                                txn_version,
+                                event_idx,
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "fees::CreatorRewardWithdrawalEvent" {
+                            creator_reward_withdrawal_events.push(
+                                event_data_to_creator_reward_withdrawal_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "fees::ProtocolFeesWithdrawalEvent" {
+                            protocol_fees_withdrawal_events.push(
+                                event_data_to_protocol_fees_withdrawal_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "fees::HoldbackWithdrawalToProtocolEvent" {
+                            holdback_withdrawal_to_protocol_events.push(
+                                event_data_to_holdback_withdrawal_to_protocol_event(
+                                    event,
+                                    txn_version,
+                                    event_idx,
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
                     }
-                    cancel_order_events.push(event_data_to_cancel_order_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        custodian_id.clone(),
-                    )?);
-                } else if event_type == change_order_size_type {
-                    let event_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("custodian_id"))?;
-                    if event_custodian_id != custodian_id {
-                        tracing::trace!(
-                            "Skipping change order size event: custodian_id mismatch (expected={}, got={})",
-                            custodian_id,
-                            event_custodian_id
-                        );
-                        continue;
-                    }
-                    change_order_size_events.push(event_data_to_change_order_size_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        custodian_id.clone(),
-                    )?);
-                } else if event_type == fill_type {
-                    let maker_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("maker_custodian_id"))?;
-                    let taker_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("taker_custodian_id"))?;
-                    if maker_custodian_id != custodian_id || taker_custodian_id != custodian_id {
-                        tracing::trace!(
-                            "Skipping fill event: custodian_id mismatch (maker={}, taker={}, expected={})",
-                            maker_custodian_id,
-                            taker_custodian_id,
-                            custodian_id
-                        );
-                        continue;
-                    }
-                    fill_events.push(event_data_to_fill_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        custodian_id.clone(),
-                    )?);
-                } else if event_type == market_registration_type {
-                    let event_underwriter_id =
-                        opt_value_to_big_decimal(event.data.get("underwriter_id"))?;
-                    if event_underwriter_id != underwriter_id {
-                        tracing::trace!(
-                            "Skipping market registration event: underwriter_id mismatch (expected={}, got={})",
-                            underwriter_id,
-                            event_underwriter_id
-                        );
-                        continue;
-                    }
-                    market_registration_events.push(event_data_to_market_registration_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        underwriter_id.clone(),
-                    )?);
-                } else if event_type == place_limit_order_type {
-                    let event_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("custodian_id"))?;
-                    if event_custodian_id != custodian_id {
-                        tracing::trace!(
-                            "Skipping place limit order event: custodian_id mismatch (expected={}, got={})",
-                            custodian_id,
-                            event_custodian_id
-                        );
-                        continue;
-                    }
-                    place_limit_order_events.push(event_data_to_place_limit_order_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        custodian_id.clone(),
-                    )?);
-                } else if event_type == place_market_order_type {
-                    let event_custodian_id =
-                        opt_value_to_big_decimal(event.data.get("custodian_id"))?;
-                    if event_custodian_id != custodian_id {
-                        tracing::trace!(
-                            "Skipping place market order event: custodian_id mismatch (expected={}, got={})",
-                            custodian_id,
-                            event_custodian_id
-                        );
-                        continue;
-                    }
-                    place_market_order_events.push(event_data_to_place_market_order_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                        custodian_id.clone(),
-                    )?);
-                }
-                /* else if event_type == place_swap_order_type {
-                    place_swap_order_events.push(event_data_to_place_swap_order_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                }  */
-                else if event_type == taker_fill_type {
-                    taker_fill_events.push(event_data_to_taker_fill_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == split_type {
-                    split_events.push(event_data_to_split_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == merge_type {
-                    merge_events.push(event_data_to_merge_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == settlement_type {
-                    settlement_events.push(event_data_to_settlement_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_creation_type {
-                    question_creation_events.push(event_data_to_question_creation_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == metadata_update_type {
-                    metadata_update_events.push(event_data_to_metadata_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_creator_whitelist_type {
-                    question_creator_whitelist_events.push(event_data_to_question_creator_whitelist_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_settlement_reset_type {
-                    question_settlement_reset_events.push(event_data_to_question_settlement_reset_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == settlement_buffer_time_increased_type {
-                    settlement_buffer_time_increased_events.push(event_data_to_settlement_buffer_time_increased_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type_matches_base(&event_type, &collateral_type_registered_type) {
-                    collateral_type_registered_events.push(event_data_to_collateral_type_registered_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_created_type {
-                    question_created_events.push(event_data_to_question_created_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == deposit_type {
-                    deposit_events.push(event_data_to_deposit_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == withdraw_type {
-                    withdraw_events.push(event_data_to_withdraw_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == redemption_type {
-                    redemption_events.push(event_data_to_redemption_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == taker_fee_withdrawal_type {
-                    taker_fee_withdrawal_events.push(event_data_to_taker_fee_withdrawal_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_creator_credits_type {
-                    question_creator_credits_events.push(event_data_to_question_creator_credits_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_creator_ban_status_change_type {
-                    question_creator_ban_status_change_events.push(event_data_to_question_creator_ban_status_change_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_holdback_params_update_type {
-                    question_holdback_params_update_events.push(event_data_to_question_holdback_params_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_taker_fees_withdrawn_type {
-                    question_taker_fees_withdrawn_events.push(event_data_to_question_taker_fees_withdrawn_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_holdback_release_type {
-                    question_holdback_release_events.push(event_data_to_question_holdback_release_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_protocol_fee_params_update_type {
-                    question_protocol_fee_params_update_events.push(event_data_to_question_protocol_fee_params_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_creator_fee_params_update_type {
-                    question_creator_fee_params_update_events.push(event_data_to_question_creator_fee_params_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_profit_discount_params_update_type {
-                    question_profit_discount_params_update_events.push(event_data_to_question_profit_discount_params_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == question_maker_volume_discount_params_update_type {
-                    question_maker_volume_discount_params_update_events.push(event_data_to_question_maker_volume_discount_params_update_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == fees_charged_type {
-                    fees_charged_events.push(event_data_to_fees_charged_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == creator_reward_withdrawal_type {
-                    creator_reward_withdrawal_events.push(event_data_to_creator_reward_withdrawal_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == protocol_fees_withdrawal_type {
-                    protocol_fees_withdrawal_events.push(event_data_to_protocol_fees_withdrawal_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
-                } else if event_type == holdback_withdrawal_to_protocol_type {
-                    holdback_withdrawal_to_protocol_events.push(event_data_to_holdback_withdrawal_to_protocol_event(
-                        event,
-                        txn_version,
-                        event_idx,
-                        time,
-                    )?);
                 } else {
                     tracing::trace!(
                         "Unhandled event type: {} (txn_version={}, event_idx={})",
@@ -2543,13 +2880,22 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                                     .expect("Failed to parse market account ID to string"),
                             )
                             .expect("Failed to parse market account ID to u128");
+                            let custodian_id = (market_account_id & HI_64) as u64;
+                            if !custodian_ids.contains(&custodian_id.to_string()) {
+                                tracing::trace!(
+                                    "Skipping balance update: custodian_id mismatch (expected={:?}, got={})",
+                                    custodian_ids,
+                                    custodian_id
+                                );
+                                continue;
+                            }
                             let data: serde_json::Value = serde_json::from_str(&table_data.value)
                                 .expect("Failed to parse MarketAccount");
                             balance_updates.push(BalanceUpdate {
                                 txn_version: txn_version.into(),
                                 handle: strip_hex_number(write.handle.to_string())?,
                                 market_id: ((market_account_id >> SHIFT_MARKET_ID) as u64).into(),
-                                custodian_id: ((market_account_id & HI_64) as u64).into(),
+                                custodian_id: custodian_id.into(),
                                 time,
                                 base_total: opt_value_to_big_decimal(data.get("base_total"))?,
                                 base_available: opt_value_to_big_decimal(
@@ -2580,7 +2926,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
         }
 
         tracing::info!(
-            "Event processing summary: processed={}, skipped={}, balance_updates={}, cancel_orders={}, change_orders={}, fills={}, market_accounts={}, market_registrations={}, limit_orders={}, market_orders={}, swap_orders={}, recognized_markets={}, taker_fills={}, splits={}, merges={}, settlements={}, question_creations={}, metadata_updates={}, question_creator_whitelists={}, question_settlement_resets={}, settlement_buffer_time_increased={}, collateral_type_registered={}, question_created={}, deposits={}, withdraws={}, redemptions={}, taker_fee_withdrawals={}, question_creator_credits={}, question_creator_ban_status_changes={}, question_holdback_params_updates={}, question_taker_fees_withdrawn={}, question_holdback_releases={}, question_protocol_fee_params_updates={}, question_creator_fee_params_updates={}, question_profit_discount_params_updates={}, question_maker_volume_discount_params_updates={}, fees_charged={}, creator_reward_withdrawals={}, protocol_fees_withdrawals={}, holdback_withdrawal_to_protocol={}",
+            "Event processing summary: processed={}, skipped={}, balance_updates={}, cancel_orders={}, change_orders={}, fills={}, market_accounts={}, market_registrations={}, limit_orders={}, market_orders={}, swap_orders={}, recognized_markets={}, taker_fills={}, splits={}, merges={}, settlements={}, question_creations={}, metadata_updates={}, question_creator_whitelists={}, question_settlement_resets={}, settlement_buffer_time_increased={}, collateral_type_registered={}, question_created={}, deposits={}, withdraws={}, redemptions={}, question_taker_fee_withdrawals={}, user_taker_fee_withdrawals={}, question_creator_credits={}, question_creator_ban_status_changes={}, question_holdback_params_updates={}, question_taker_fees_withdrawn={}, question_holdback_releases={}, question_protocol_fee_params_updates={}, question_creator_fee_params_updates={}, question_profit_discount_params_updates={}, question_maker_volume_discount_params_updates={}, fees_charged={}, creator_reward_withdrawals={}, protocol_fees_withdrawals={}, holdback_withdrawal_to_protocol={}",
             processed_events,
             skipped_events,
             balance_updates.len(),
@@ -2607,7 +2953,8 @@ impl ProcessorTrait for EconiaTransactionProcessor {
             deposit_events.len(),
             withdraw_events.len(),
             redemption_events.len(),
-            taker_fee_withdrawal_events.len(),
+            question_taker_fee_withdrawal_events.len(),
+            user_taker_fee_withdrawal_events.len(),
             question_creator_credits_events.len(),
             question_creator_ban_status_change_events.len(),
             question_holdback_params_update_events.len(),
@@ -2653,29 +3000,38 @@ impl ProcessorTrait for EconiaTransactionProcessor {
             let question_creation_events = question_creation_events.clone();
             let metadata_update_events = metadata_update_events.clone();
 
-            // New prediction market event vectors
+            // New prediction market event vector clones
             let question_creator_whitelist_events = question_creator_whitelist_events.clone();
             let question_settlement_reset_events = question_settlement_reset_events.clone();
-            let settlement_buffer_time_increased_events = settlement_buffer_time_increased_events.clone();
+            let settlement_buffer_time_increased_events =
+                settlement_buffer_time_increased_events.clone();
             let collateral_type_registered_events = collateral_type_registered_events.clone();
             let question_created_events = question_created_events.clone();
             let deposit_events = deposit_events.clone();
             let withdraw_events = withdraw_events.clone();
             let redemption_events = redemption_events.clone();
-            let taker_fee_withdrawal_events = taker_fee_withdrawal_events.clone();
+            let question_taker_fee_withdrawal_events = question_taker_fee_withdrawal_events.clone();
+            let user_taker_fee_withdrawal_events = user_taker_fee_withdrawal_events.clone();
             let question_creator_credits_events = question_creator_credits_events.clone();
-            let question_creator_ban_status_change_events = question_creator_ban_status_change_events.clone();
-            let question_holdback_params_update_events = question_holdback_params_update_events.clone();
+            let question_creator_ban_status_change_events =
+                question_creator_ban_status_change_events.clone();
+            let question_holdback_params_update_events =
+                question_holdback_params_update_events.clone();
             let question_taker_fees_withdrawn_events = question_taker_fees_withdrawn_events.clone();
             let question_holdback_release_events = question_holdback_release_events.clone();
-            let question_protocol_fee_params_update_events = question_protocol_fee_params_update_events.clone();
-            let question_creator_fee_params_update_events = question_creator_fee_params_update_events.clone();
-            let question_profit_discount_params_update_events = question_profit_discount_params_update_events.clone();
-            let question_maker_volume_discount_params_update_events = question_maker_volume_discount_params_update_events.clone();
+            let question_protocol_fee_params_update_events =
+                question_protocol_fee_params_update_events.clone();
+            let question_creator_fee_params_update_events =
+                question_creator_fee_params_update_events.clone();
+            let question_profit_discount_params_update_events =
+                question_profit_discount_params_update_events.clone();
+            let question_maker_volume_discount_params_update_events =
+                question_maker_volume_discount_params_update_events.clone();
             let fees_charged_events = fees_charged_events.clone();
             let creator_reward_withdrawal_events = creator_reward_withdrawal_events.clone();
             let protocol_fees_withdrawal_events = protocol_fees_withdrawal_events.clone();
-            let holdback_withdrawal_to_protocol_events = holdback_withdrawal_to_protocol_events.clone();
+            let holdback_withdrawal_to_protocol_events =
+                holdback_withdrawal_to_protocol_events.clone();
 
             if t.run::<_, Error, _>(|pg_conn| {
                 async move {
@@ -2690,44 +3046,188 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     insert_place_swap_order_events(pg_conn, place_swap_order_events).await?;
                     insert_recognized_market_events(pg_conn, recognized_market_events).await?;
 
-                    tracing::info!("inserting taker fill events");
+                    tracing::info!("inserting {} taker fill events", taker_fill_events.len());
 
                     insert_taker_fill_events(pg_conn, taker_fill_events).await?;
 
-                    tracing::info!("inserting split events");
+                    tracing::info!("inserting {} split events", split_events.len());
 
                     insert_split_events(pg_conn, split_events).await?;
 
-                    tracing::info!("inserting merge events");
+                    tracing::info!("inserting {} merge events", merge_events.len());
 
                     insert_merge_events(pg_conn, merge_events).await?;
+
+                    tracing::info!("inserting {} settlement events", settlement_events.len());
+
                     insert_settlement_events(pg_conn, settlement_events).await?;
+
+                    tracing::info!("inserting {} question creation events", question_creation_events.len());
+
                     insert_question_creation_events(pg_conn, question_creation_events).await?;
+
+                    tracing::info!("inserting {} metadata update events", metadata_update_events.len());
+
                     insert_metadata_update_events(pg_conn, metadata_update_events).await?;
 
+                    tracing::info!("inserting {} question creator whitelist events", question_creator_whitelist_events.len());
+
                     // Insert new prediction market events
-                    insert_question_creator_whitelist_events(pg_conn, question_creator_whitelist_events).await?;
-                    insert_question_settlement_reset_events(pg_conn, question_settlement_reset_events).await?;
-                    insert_settlement_buffer_time_increased_events(pg_conn, settlement_buffer_time_increased_events).await?;
-                    insert_collateral_type_registered_events(pg_conn, collateral_type_registered_events).await?;
+                    insert_question_creator_whitelist_events(
+                        pg_conn,
+                        question_creator_whitelist_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question settlement reset events", question_settlement_reset_events.len());
+
+                    insert_question_settlement_reset_events(
+                        pg_conn,
+                        question_settlement_reset_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} settlement buffer time increased events", settlement_buffer_time_increased_events.len());
+
+                    insert_settlement_buffer_time_increased_events(
+                        pg_conn,
+                        settlement_buffer_time_increased_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} collateral type registered events", collateral_type_registered_events.len());
+
+                    insert_collateral_type_registered_events(
+                        pg_conn,
+                        collateral_type_registered_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question created events", question_created_events.len());
+
                     insert_question_created_events(pg_conn, question_created_events).await?;
+
+                    tracing::info!("inserting {} deposit events", deposit_events.len());
+
                     insert_deposit_events(pg_conn, deposit_events).await?;
+
+                    tracing::info!("inserting {} withdraw events", withdraw_events.len());
+
                     insert_withdraw_events(pg_conn, withdraw_events).await?;
+
+                    tracing::info!("inserting {} redemption events", redemption_events.len());
+
                     insert_redemption_events(pg_conn, redemption_events).await?;
-                    insert_taker_fee_withdrawal_events(pg_conn, taker_fee_withdrawal_events).await?;
-                    insert_question_creator_credits_events(pg_conn, question_creator_credits_events).await?;
-                    insert_question_creator_ban_status_change_events(pg_conn, question_creator_ban_status_change_events).await?;
-                    insert_question_holdback_params_update_events(pg_conn, question_holdback_params_update_events).await?;
-                    insert_question_taker_fees_withdrawn_events(pg_conn, question_taker_fees_withdrawn_events).await?;
-                    insert_question_holdback_release_events(pg_conn, question_holdback_release_events).await?;
-                    insert_question_protocol_fee_params_update_events(pg_conn, question_protocol_fee_params_update_events).await?;
-                    insert_question_creator_fee_params_update_events(pg_conn, question_creator_fee_params_update_events).await?;
-                    insert_question_profit_discount_params_update_events(pg_conn, question_profit_discount_params_update_events).await?;
-                    insert_question_maker_volume_discount_params_update_events(pg_conn, question_maker_volume_discount_params_update_events).await?;
+
+                    tracing::info!("inserting {} question taker fee withdrawal events", question_taker_fee_withdrawal_events.len());
+
+                    insert_question_taker_fee_withdrawal_events(pg_conn, question_taker_fee_withdrawal_events)
+                        .await?;
+
+                    tracing::info!("inserting {} user taker fee withdrawal events", user_taker_fee_withdrawal_events.len());
+
+                    insert_user_taker_fee_withdrawal_events(pg_conn, user_taker_fee_withdrawal_events)
+                        .await?;
+
+                    tracing::info!("inserting {} question creator credits events", question_creator_credits_events.len());
+
+                    insert_question_creator_credits_events(
+                        pg_conn,
+                        question_creator_credits_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question creator ban status change events", question_creator_ban_status_change_events.len());
+
+                    insert_question_creator_ban_status_change_events(
+                        pg_conn,
+                        question_creator_ban_status_change_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question holdback params update events", question_holdback_params_update_events.len());
+
+                    insert_question_holdback_params_update_events(
+                        pg_conn,
+                        question_holdback_params_update_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question taker fees withdrawn events", question_taker_fees_withdrawn_events.len());
+
+                    insert_question_taker_fees_withdrawn_events(
+                        pg_conn,
+                        question_taker_fees_withdrawn_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question holdback release events", question_holdback_release_events.len());
+
+                    insert_question_holdback_release_events(
+                        pg_conn,
+                        question_holdback_release_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question protocol fee params update events", question_protocol_fee_params_update_events.len());
+
+                    insert_question_protocol_fee_params_update_events(
+                        pg_conn,
+                        question_protocol_fee_params_update_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question creator fee params update events", question_creator_fee_params_update_events.len());
+
+                    insert_question_creator_fee_params_update_events(
+                        pg_conn,
+                        question_creator_fee_params_update_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question profit discount params update events", question_profit_discount_params_update_events.len());
+
+                    insert_question_profit_discount_params_update_events(
+                        pg_conn,
+                        question_profit_discount_params_update_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} question maker volume discount params update events", question_maker_volume_discount_params_update_events.len());
+
+                    insert_question_maker_volume_discount_params_update_events(
+                        pg_conn,
+                        question_maker_volume_discount_params_update_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} fees charged events", fees_charged_events.len());
+
                     insert_fees_charged_events(pg_conn, fees_charged_events).await?;
-                    insert_creator_reward_withdrawal_events(pg_conn, creator_reward_withdrawal_events).await?;
-                    insert_protocol_fees_withdrawal_events(pg_conn, protocol_fees_withdrawal_events).await?;
-                    insert_holdback_withdrawal_to_protocol_events(pg_conn, holdback_withdrawal_to_protocol_events).await?;
+
+                    tracing::info!("inserting {} creator reward withdrawal events", creator_reward_withdrawal_events.len());
+
+                    insert_creator_reward_withdrawal_events(
+                        pg_conn,
+                        creator_reward_withdrawal_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} protocol fees withdrawal events", protocol_fees_withdrawal_events.len());
+
+                    insert_protocol_fees_withdrawal_events(
+                        pg_conn,
+                        protocol_fees_withdrawal_events,
+                    )
+                    .await?;
+
+                    tracing::info!("inserting {} holdback withdrawal to protocol events", holdback_withdrawal_to_protocol_events.len());
+
+                    insert_holdback_withdrawal_to_protocol_events(
+                        pg_conn,
+                        holdback_withdrawal_to_protocol_events,
+                    )
+                    .await?;
 
                     Ok(())
                 }
