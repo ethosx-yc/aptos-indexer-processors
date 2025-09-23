@@ -30,6 +30,10 @@ use econia_db::{
         QuestionTakerFeesWithdrawnEvent, RecognizedMarketEvent, RedemptionEvent,
         SettlementBufferTimeIncreasedEvent, SettlementEvent, SplitEvent, QuestionTakerFeeWithdrawalEvent, UserTakerFeeWithdrawalEvent,
         TakerFillEvent, WithdrawEvent,
+        DisputeRaisedEvent, DisputeResolvedSettlementEvent, DisputeResolvedResetEvent, DisputeFeeUpdatedEvent,
+        SettlementBufferIncrementUpdatedEvent, FundsWithdrawnEvent,
+        CreditsPurchasedEvent, CreditsIssuedEvent, PriceUpdatedEvent,
+        RoleAssignedEvent, RoleRevokedEvent, DeployerOwnershipTransferredEvent, PackagePublishEvent, PackageFreezeEvent,
     },
     schema::public::{
         balance_updates_by_handle, cancel_order_events, change_order_size_events,
@@ -47,6 +51,10 @@ use econia_db::{
         recognized_market_events, redemption_events, settlement_buffer_time_increased_events,
         settlement_events, split_events, question_taker_fee_withdrawal_events, user_taker_fee_withdrawal_events, taker_fill_events,
         withdraw_events,
+        dispute_raised_events, dispute_resolved_settlement_events, dispute_resolved_reset_events, dispute_fee_updated_events,
+        settlement_buffer_increment_updated_events, funds_withdrawn_events,
+        credits_purchased_events, credits_issued_events, price_updated_events,
+        role_assigned_events, role_revoked_events, deployer_ownership_transferred_events, package_publish_events, package_freeze_events,
     },
 };
 
@@ -103,6 +111,9 @@ pub struct EconiaProcessorConfig {
     pub econia_address: String,
     pub prediction_market_addresses: Vec<String>,
     pub prediction_market_deployer_addresses: Vec<String>,
+    pub prediction_market_deployer_controller_address: String,
+    pub credit_dispenser_address: String,
+    pub dispute_handler_address: String,
     pub underwriter_ids: Vec<BigDecimal>,
     pub custodian_ids: Vec<BigDecimal>,
 }
@@ -513,7 +524,7 @@ async fn insert_taker_fill_events(
         }
     }
 
-    tracing::info!(
+    tracing::debug!(
         "Successfully completed insert_taker_fill_events for {} events",
         events.len()
     );
@@ -932,6 +943,203 @@ async fn insert_holdback_withdrawal_to_protocol_events(
     let chunks = events.chunks(MAX_EVENTS_PER_CHUNCK);
     for e in chunks {
         diesel::insert_into(holdback_withdrawal_to_protocol_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+// New: batch inserters for added event families
+async fn insert_dispute_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<DisputeRaisedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(dispute_raised_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_dispute_resolved_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<DisputeResolvedSettlementEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(dispute_resolved_settlement_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_dispute_reset_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<DisputeResolvedResetEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(dispute_resolved_reset_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_fees_updated_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<DisputeFeeUpdatedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(dispute_fee_updated_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_settlement_buffer_increment_updated_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<SettlementBufferIncrementUpdatedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(settlement_buffer_increment_updated_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_funds_withdrawn_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<FundsWithdrawnEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(funds_withdrawn_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_credits_purchased_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<CreditsPurchasedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(credits_purchased_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_credits_issued_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<CreditsIssuedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(credits_issued_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_price_updated_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<PriceUpdatedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(price_updated_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_role_assigned_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<RoleAssignedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(role_assigned_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_role_revoked_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<RoleRevokedEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(role_revoked_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_deployer_ownership_transferred_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<DeployerOwnershipTransferredEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(deployer_ownership_transferred_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_package_publish_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<PackagePublishEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(package_publish_events::table)
+            .values(e)
+            .on_conflict_do_nothing()
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_package_freeze_events(
+    conn: &mut AsyncPgConnection,
+    events: Vec<PackageFreezeEvent>,
+) -> Result<(), diesel::result::Error> {
+    for e in events.chunks(MAX_EVENTS_PER_CHUNCK) {
+        diesel::insert_into(package_freeze_events::table)
             .values(e)
             .on_conflict_do_nothing()
             .execute(conn)
@@ -2163,6 +2371,260 @@ fn event_data_to_holdback_withdrawal_to_protocol_event(
     })
 }
 
+// New helper constructors for added event families
+fn event_data_to_dispute_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<DisputeRaisedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(DisputeRaisedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        question_id: opt_value_to_big_decimal(data.get("question_id"))?,
+        disputer: opt_value_to_string(data.get("disputer"))?,
+    })
+}
+
+fn event_data_to_dispute_resolved_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<DisputeResolvedSettlementEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(DisputeResolvedSettlementEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        question_id: opt_value_to_big_decimal(data.get("question_id"))?,
+        settlement_price: opt_value_to_big_decimal(data.get("settlement_price"))?,
+        disputer: opt_value_to_string(data.get("disputer"))?,
+        rewarded: opt_value_to_bool(data.get("rewarded"))?,
+    })
+}
+
+fn event_data_to_dispute_reset_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<DisputeResolvedResetEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(DisputeResolvedResetEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        question_id: opt_value_to_big_decimal(data.get("question_id"))?,
+        disputer: opt_value_to_string(data.get("disputer"))?,
+        rewarded: opt_value_to_bool(data.get("rewarded"))?,
+    })
+}
+
+fn event_data_to_fees_updated_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<DisputeFeeUpdatedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(DisputeFeeUpdatedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        old_fee: opt_value_to_big_decimal(data.get("old_fee"))?,
+        new_fee: opt_value_to_big_decimal(data.get("new_fee"))?,
+    })
+}
+
+fn event_data_to_settlement_buffer_increment_updated_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<SettlementBufferIncrementUpdatedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(SettlementBufferIncrementUpdatedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        old_settlement_buffer_increment: opt_value_to_big_decimal(data.get("old_settlement_buffer_increment"))?,
+        new_settlement_buffer_increment: opt_value_to_big_decimal(data.get("new_settlement_buffer_increment"))?,
+    })
+}
+
+fn event_data_to_funds_withdrawn_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<FundsWithdrawnEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(FundsWithdrawnEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        amount: opt_value_to_big_decimal(data.get("amount"))?,
+        destination: opt_value_to_string(data.get("destination"))?,
+    })
+}
+
+fn event_data_to_credits_purchased_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<CreditsPurchasedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(CreditsPurchasedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        buyer: opt_value_to_string(data.get("buyer"))?,
+        payment_amount: opt_value_to_big_decimal(data.get("payment_amount"))?,
+        credits_issued: opt_value_to_big_decimal(data.get("credits_issued"))?,
+    })
+}
+
+fn event_data_to_credits_issued_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<CreditsIssuedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(CreditsIssuedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        buyer: opt_value_to_string(data.get("buyer"))?,
+        credits_issued: opt_value_to_big_decimal(data.get("credits_issued"))?,
+    })
+}
+
+fn event_data_to_price_updated_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<PriceUpdatedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(PriceUpdatedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        old_price: opt_value_to_big_decimal(data.get("old_price"))?,
+        new_price: opt_value_to_big_decimal(data.get("new_price"))?,
+    })
+}
+
+fn event_data_to_role_assigned_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<RoleAssignedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(RoleAssignedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        account: opt_value_to_string(data.get("account"))?,
+        role_id: opt_value_to_i16(data.get("role_id"))?,
+    })
+}
+
+fn event_data_to_role_revoked_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<RoleRevokedEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(RoleRevokedEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        account: opt_value_to_string(data.get("account"))?,
+        role_id: opt_value_to_i16(data.get("role_id"))?,
+    })
+}
+
+fn event_data_to_deployer_ownership_transferred_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<DeployerOwnershipTransferredEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(DeployerOwnershipTransferredEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        new_owner: opt_value_to_string(data.get("new_owner"))?,
+    })
+}
+
+fn event_data_to_package_publish_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<PackagePublishEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(PackagePublishEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        object_address: opt_value_to_string(data.get("object_address"))?,
+    })
+}
+
+fn event_data_to_package_freeze_event(
+    event: &EventModel,
+    txn_version: BigDecimal,
+    event_idx: BigDecimal,
+    time: DateTime<Utc>,
+    contract_address: String,
+) -> anyhow::Result<PackageFreezeEvent> {
+    let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+    Ok(PackageFreezeEvent {
+        txn_version,
+        event_idx,
+        contract_address,
+        time,
+        object_address: opt_value_to_string(data.get("object_address"))?,
+    })
+}
+
 #[async_trait]
 impl ProcessorTrait for EconiaTransactionProcessor {
     fn name(&self) -> &'static str {
@@ -2212,6 +2674,9 @@ impl ProcessorTrait for EconiaTransactionProcessor {
         );
 
         let econia_address = strip_hex_number(self.config.econia_address.clone())?;
+        let prediction_market_deployer_controller_address = strip_hex_number(self.config.prediction_market_deployer_controller_address.clone())?;
+        let credit_dispenser_address = strip_hex_number(self.config.credit_dispenser_address.clone())?;
+        let dispute_handler_address = strip_hex_number(self.config.dispute_handler_address.clone())?;
         let market_accounts_type_string = format!("{econia_address}::user::MarketAccounts");
         let market_account_type_string = format!("{econia_address}::user::MarketAccount");
 
@@ -2296,6 +2761,26 @@ impl ProcessorTrait for EconiaTransactionProcessor {
         let mut protocol_fees_withdrawal_events = vec![];
         let mut holdback_withdrawal_to_protocol_events = vec![];
 
+        // New: dispute handler
+        let mut dispute_raised_events = vec![];
+        let mut dispute_resolved_settlement_events = vec![];
+        let mut dispute_resolved_reset_events = vec![];
+        let mut dispute_fee_updated_events = vec![];
+        let mut settlement_buffer_increment_updated_events = vec![];
+        let mut funds_withdrawn_events = vec![];
+
+        // New: credit dispenser
+        let mut credits_purchased_events = vec![];
+        let mut credits_issued_events = vec![];
+        let mut price_updated_events = vec![];
+
+        // New: deployer controller
+        let mut role_assigned_events = vec![];
+        let mut role_revoked_events = vec![];
+        let mut deployer_ownership_transferred_events = vec![];
+        let mut package_publish_events = vec![];
+        let mut package_freeze_events = vec![];
+
         let mut processed_events = 0;
         let mut skipped_events = 0;
 
@@ -2327,7 +2812,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     None
                 };
 
-            tracing::info!(
+            tracing::debug!(
                 "Processing transaction {}/{}: version={}, block_height={}, events={}",
                 txn_index + 1,
                 user_transactions.len(),
@@ -2356,7 +2841,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
 
                 processed_events += 1;
 
-                tracing::info!(
+                tracing::debug!(
                     "Processing event {}/{}: type={}, address={}, data={:?}",
                     index + 1,
                     events.len(),
@@ -2817,6 +3302,141 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                             );
                         }
                     }
+                } else if credit_dispenser_address == address {
+                    // Credit dispenser events - switch on modules
+                    if tail.starts_with("credits_dispenser::") {
+                        if tail == "credits_dispenser::CreditsPurchasedEvent" {
+                            credits_purchased_events.push(event_data_to_credits_purchased_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "credits_dispenser::CreditsIssuedEvent" {
+                            credits_issued_events.push(event_data_to_credits_issued_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "credits_dispenser::PriceUpdatedEvent" {
+                            price_updated_events.push(event_data_to_price_updated_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        }
+                    }
+                } else if dispute_handler_address == address {
+                    // Dispute handler events - switch on modules
+                    if tail.starts_with("dispute_handler::") {
+                        if tail == "dispute_handler::DisputeRaisedEvent" {
+                            dispute_raised_events.push(event_data_to_dispute_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "dispute_handler::DisputeResolvedSettlementEvent" {
+                            dispute_resolved_settlement_events.push(event_data_to_dispute_resolved_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "dispute_handler::DisputeResolvedResetEvent" {
+                            dispute_resolved_reset_events.push(event_data_to_dispute_reset_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "dispute_handler::DisputeFeeUpdatedEvent" {
+                            dispute_fee_updated_events.push(event_data_to_fees_updated_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "dispute_handler::SettlementBufferIncrementUpdatedEvent" {
+                            settlement_buffer_increment_updated_events.push(
+                                event_data_to_settlement_buffer_increment_updated_event(
+                                    event,
+                                    txn_version.clone(),
+                                    event_idx.clone(),
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        } else if tail == "dispute_handler::FundsWithdrawnEvent" {
+                            funds_withdrawn_events.push(event_data_to_funds_withdrawn_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        }
+                    }
+                } else if prediction_market_deployer_controller_address == address {
+                    // Prediction market deployer controller events - switch on modules
+                    if tail.starts_with("controller::") {
+                        let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+                        if tail == "controller::RoleAssignedEvent" {
+                            role_assigned_events.push(event_data_to_role_assigned_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "controller::RoleRevokedEvent" {
+                            role_revoked_events.push(event_data_to_role_revoked_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "controller::DeployerOwnershipTransferredEvent" {
+                            deployer_ownership_transferred_events.push(
+                                event_data_to_deployer_ownership_transferred_event(
+                                    event,
+                                    txn_version.clone(),
+                                    event_idx.clone(),
+                                    time,
+                                    address.clone(),
+                                )?,
+                            );
+                        }
+                    } else if tail.starts_with("package_manager::") {
+                        let data = event.data.as_object().ok_or(anyhow!("data is not an object"))?;
+                        if tail == "package_manager::Publish" {
+                            package_publish_events.push(event_data_to_package_publish_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        } else if tail == "package_manager::Freeze" {
+                            package_freeze_events.push(event_data_to_package_freeze_event(
+                                event,
+                                txn_version.clone(),
+                                event_idx.clone(),
+                                time,
+                                address.clone(),
+                            )?);
+                        }
+                    }
                 } else {
                     tracing::trace!(
                         "Unhandled event type: {} (txn_version={}, event_idx={})",
@@ -3033,6 +3653,26 @@ impl ProcessorTrait for EconiaTransactionProcessor {
             let holdback_withdrawal_to_protocol_events =
                 holdback_withdrawal_to_protocol_events.clone();
 
+            // New clones for added event groups
+            let dispute_raised_events = dispute_raised_events.clone();
+            let dispute_resolved_settlement_events = dispute_resolved_settlement_events.clone();
+            let dispute_resolved_reset_events = dispute_resolved_reset_events.clone();
+            let dispute_fee_updated_events = dispute_fee_updated_events.clone();
+            let settlement_buffer_increment_updated_events =
+                settlement_buffer_increment_updated_events.clone();
+            let funds_withdrawn_events = funds_withdrawn_events.clone();
+
+            let credits_purchased_events = credits_purchased_events.clone();
+            let credits_issued_events = credits_issued_events.clone();
+            let price_updated_events = price_updated_events.clone();
+
+            let role_assigned_events = role_assigned_events.clone();
+            let role_revoked_events = role_revoked_events.clone();
+            let deployer_ownership_transferred_events =
+                deployer_ownership_transferred_events.clone();
+            let package_publish_events = package_publish_events.clone();
+            let package_freeze_events = package_freeze_events.clone();
+
             if t.run::<_, Error, _>(|pg_conn| {
                 async move {
                     insert_balance_updates(pg_conn, balance_updates).await?;
@@ -3046,31 +3686,31 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     insert_place_swap_order_events(pg_conn, place_swap_order_events).await?;
                     insert_recognized_market_events(pg_conn, recognized_market_events).await?;
 
-                    tracing::info!("inserting {} taker fill events", taker_fill_events.len());
+                    tracing::debug!("inserting {} taker fill events", taker_fill_events.len());
 
                     insert_taker_fill_events(pg_conn, taker_fill_events).await?;
 
-                    tracing::info!("inserting {} split events", split_events.len());
+                    tracing::debug!("inserting {} split events", split_events.len());
 
                     insert_split_events(pg_conn, split_events).await?;
 
-                    tracing::info!("inserting {} merge events", merge_events.len());
+                    tracing::debug!("inserting {} merge events", merge_events.len());
 
                     insert_merge_events(pg_conn, merge_events).await?;
 
-                    tracing::info!("inserting {} settlement events", settlement_events.len());
+                    tracing::debug!("inserting {} settlement events", settlement_events.len());
 
                     insert_settlement_events(pg_conn, settlement_events).await?;
 
-                    tracing::info!("inserting {} question creation events", question_creation_events.len());
+                    tracing::debug!("inserting {} question creation events", question_creation_events.len());
 
                     insert_question_creation_events(pg_conn, question_creation_events).await?;
 
-                    tracing::info!("inserting {} metadata update events", metadata_update_events.len());
+                    tracing::debug!("inserting {} metadata update events", metadata_update_events.len());
 
                     insert_metadata_update_events(pg_conn, metadata_update_events).await?;
 
-                    tracing::info!("inserting {} question creator whitelist events", question_creator_whitelist_events.len());
+                    tracing::debug!("inserting {} question creator whitelist events", question_creator_whitelist_events.len());
 
                     // Insert new prediction market events
                     insert_question_creator_whitelist_events(
@@ -3079,7 +3719,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question settlement reset events", question_settlement_reset_events.len());
+                    tracing::debug!("inserting {} question settlement reset events", question_settlement_reset_events.len());
 
                     insert_question_settlement_reset_events(
                         pg_conn,
@@ -3087,7 +3727,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} settlement buffer time increased events", settlement_buffer_time_increased_events.len());
+                    tracing::debug!("inserting {} settlement buffer time increased events", settlement_buffer_time_increased_events.len());
 
                     insert_settlement_buffer_time_increased_events(
                         pg_conn,
@@ -3095,7 +3735,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} collateral type registered events", collateral_type_registered_events.len());
+                    tracing::debug!("inserting {} collateral type registered events", collateral_type_registered_events.len());
 
                     insert_collateral_type_registered_events(
                         pg_conn,
@@ -3103,33 +3743,33 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question created events", question_created_events.len());
+                    tracing::debug!("inserting {} question created events", question_created_events.len());
 
                     insert_question_created_events(pg_conn, question_created_events).await?;
 
-                    tracing::info!("inserting {} deposit events", deposit_events.len());
+                    tracing::debug!("inserting {} deposit events", deposit_events.len());
 
                     insert_deposit_events(pg_conn, deposit_events).await?;
 
-                    tracing::info!("inserting {} withdraw events", withdraw_events.len());
+                    tracing::debug!("inserting {} withdraw events", withdraw_events.len());
 
                     insert_withdraw_events(pg_conn, withdraw_events).await?;
 
-                    tracing::info!("inserting {} redemption events", redemption_events.len());
+                    tracing::debug!("inserting {} redemption events", redemption_events.len());
 
                     insert_redemption_events(pg_conn, redemption_events).await?;
 
-                    tracing::info!("inserting {} question taker fee withdrawal events", question_taker_fee_withdrawal_events.len());
+                    tracing::debug!("inserting {} question taker fee withdrawal events", question_taker_fee_withdrawal_events.len());
 
                     insert_question_taker_fee_withdrawal_events(pg_conn, question_taker_fee_withdrawal_events)
                         .await?;
 
-                    tracing::info!("inserting {} user taker fee withdrawal events", user_taker_fee_withdrawal_events.len());
+                    tracing::debug!("inserting {} user taker fee withdrawal events", user_taker_fee_withdrawal_events.len());
 
                     insert_user_taker_fee_withdrawal_events(pg_conn, user_taker_fee_withdrawal_events)
                         .await?;
 
-                    tracing::info!("inserting {} question creator credits events", question_creator_credits_events.len());
+                    tracing::debug!("inserting {} question creator credits events", question_creator_credits_events.len());
 
                     insert_question_creator_credits_events(
                         pg_conn,
@@ -3137,7 +3777,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question creator ban status change events", question_creator_ban_status_change_events.len());
+                    tracing::debug!("inserting {} question creator ban status change events", question_creator_ban_status_change_events.len());
 
                     insert_question_creator_ban_status_change_events(
                         pg_conn,
@@ -3145,7 +3785,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question holdback params update events", question_holdback_params_update_events.len());
+                    tracing::debug!("inserting {} question holdback params update events", question_holdback_params_update_events.len());
 
                     insert_question_holdback_params_update_events(
                         pg_conn,
@@ -3153,7 +3793,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question taker fees withdrawn events", question_taker_fees_withdrawn_events.len());
+                    tracing::debug!("inserting {} question taker fees withdrawn events", question_taker_fees_withdrawn_events.len());
 
                     insert_question_taker_fees_withdrawn_events(
                         pg_conn,
@@ -3161,7 +3801,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question holdback release events", question_holdback_release_events.len());
+                    tracing::debug!("inserting {} question holdback release events", question_holdback_release_events.len());
 
                     insert_question_holdback_release_events(
                         pg_conn,
@@ -3169,7 +3809,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question protocol fee params update events", question_protocol_fee_params_update_events.len());
+                    tracing::debug!("inserting {} question protocol fee params update events", question_protocol_fee_params_update_events.len());
 
                     insert_question_protocol_fee_params_update_events(
                         pg_conn,
@@ -3177,7 +3817,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question creator fee params update events", question_creator_fee_params_update_events.len());
+                    tracing::debug!("inserting {} question creator fee params update events", question_creator_fee_params_update_events.len());
 
                     insert_question_creator_fee_params_update_events(
                         pg_conn,
@@ -3185,7 +3825,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question profit discount params update events", question_profit_discount_params_update_events.len());
+                    tracing::debug!("inserting {} question profit discount params update events", question_profit_discount_params_update_events.len());
 
                     insert_question_profit_discount_params_update_events(
                         pg_conn,
@@ -3193,7 +3833,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} question maker volume discount params update events", question_maker_volume_discount_params_update_events.len());
+                    tracing::debug!("inserting {} question maker volume discount params update events", question_maker_volume_discount_params_update_events.len());
 
                     insert_question_maker_volume_discount_params_update_events(
                         pg_conn,
@@ -3201,11 +3841,11 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} fees charged events", fees_charged_events.len());
+                    tracing::debug!("inserting {} fees charged events", fees_charged_events.len());
 
                     insert_fees_charged_events(pg_conn, fees_charged_events).await?;
 
-                    tracing::info!("inserting {} creator reward withdrawal events", creator_reward_withdrawal_events.len());
+                    tracing::debug!("inserting {} creator reward withdrawal events", creator_reward_withdrawal_events.len());
 
                     insert_creator_reward_withdrawal_events(
                         pg_conn,
@@ -3213,7 +3853,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} protocol fees withdrawal events", protocol_fees_withdrawal_events.len());
+                    tracing::debug!("inserting {} protocol fees withdrawal events", protocol_fees_withdrawal_events.len());
 
                     insert_protocol_fees_withdrawal_events(
                         pg_conn,
@@ -3221,7 +3861,32 @@ impl ProcessorTrait for EconiaTransactionProcessor {
                     )
                     .await?;
 
-                    tracing::info!("inserting {} holdback withdrawal to protocol events", holdback_withdrawal_to_protocol_events.len());
+                    // Insert new groups
+                    insert_dispute_events(pg_conn, dispute_raised_events).await?;
+                    insert_dispute_resolved_events(pg_conn, dispute_resolved_settlement_events).await?;
+                    insert_dispute_reset_events(pg_conn, dispute_resolved_reset_events).await?;
+                    insert_fees_updated_events(pg_conn, dispute_fee_updated_events).await?;
+                    insert_settlement_buffer_increment_updated_events(
+                        pg_conn,
+                        settlement_buffer_increment_updated_events,
+                    )
+                    .await?;
+                    insert_funds_withdrawn_events(pg_conn, funds_withdrawn_events).await?;
+
+                    insert_credits_purchased_events(pg_conn, credits_purchased_events).await?;
+                    insert_credits_issued_events(pg_conn, credits_issued_events).await?;
+                    insert_price_updated_events(pg_conn, price_updated_events).await?;
+
+                    insert_role_assigned_events(pg_conn, role_assigned_events).await?;
+                    insert_role_revoked_events(pg_conn, role_revoked_events).await?;
+                    insert_deployer_ownership_transferred_events(
+                        pg_conn,
+                        deployer_ownership_transferred_events,
+                    )
+                    .await?;
+                    insert_package_publish_events(pg_conn, package_publish_events).await?;
+                    insert_package_freeze_events(pg_conn, package_freeze_events).await?;
+                    tracing::debug!("inserting {} holdback withdrawal to protocol events", holdback_withdrawal_to_protocol_events.len());
 
                     insert_holdback_withdrawal_to_protocol_events(
                         pg_conn,
@@ -3236,7 +3901,7 @@ impl ProcessorTrait for EconiaTransactionProcessor {
             .await
             .is_ok()
             {
-                tracing::info!(
+                tracing::debug!(
                     "Database transaction completed successfully on attempt {}",
                     i + 1
                 );
