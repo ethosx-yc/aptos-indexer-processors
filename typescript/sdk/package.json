@@ -19,7 +19,7 @@
     "google-protobuf": "^3.21.2",
     "pg-connection-string": "^2.6.2",
     "timer-node": "^5.0.7",
-    "typeorm": "=0.3.17",
+    "typeorm": "=0.3.26",
     "typeorm-naming-strategies": "^4.1.0"
   },
   "devDependencies": {
